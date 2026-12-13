@@ -80,31 +80,20 @@ func TestConcurrentTransitions(t *testing.T) {
 	}
 }
 
-// waitingContext signals when Run has begun waiting for shutdown.
-type waitingContext struct {
-	context.Context
-	waiting chan struct{}
-}
-
-func (c waitingContext) Done() <-chan struct{} {
-	close(c.waiting)
-	return c.Context.Done()
-}
-
 func TestRun(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stopped := errors.New("shutdown")
-	app := withHooks(t, of.Hook{OnStop: func(c context.Context) error {
+	startup := make(chan context.Context, 1)
+	app := withHooks(t, of.Hook{OnStart: func(c context.Context) error { startup <- c; return nil }, OnStop: func(c context.Context) error {
 		if c.Err() != nil {
 			return c.Err()
 		}
 		return stopped
 	}})
 	done := make(chan error, 1)
-	waiting := make(chan struct{})
-	go func() { done <- app.Run(waitingContext{ctx, waiting}) }()
-	<-waiting
+	go func() { done <- app.Run(ctx) }()
+	<-(<-startup).Done()
 	cancel()
 	if err := <-done; !errors.Is(err, stopped) {
 		t.Fatal(err)

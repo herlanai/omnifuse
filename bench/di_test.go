@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	of "github.com/herlanai/omnifuse"
-	"go.uber.org/fx"
 )
 
 type config struct{ port int }
@@ -40,21 +39,12 @@ func (s *server) stop(context.Context) error {
 	return nil
 }
 
-func fxServer(c *config, s *service, lc fx.Lifecycle) *server {
-	srv := newServer(c, s)
-	lc.Append(fx.Hook{OnStart: srv.start, OnStop: srv.stop})
-	return srv
-}
 func ofServer(c *config, s *service, lc *of.Lifecycle) *server {
 	srv := newServer(c, s)
 	lc.Append(of.Hook{OnStart: srv.start, OnStop: srv.stop})
 	return srv
 }
 
-func fxApp() (*fx.App, error) {
-	a := fx.New(fx.NopLogger, fx.Provide(newConfig, newStore, newService, newServer), fx.Invoke(use))
-	return a, a.Err()
-}
 func standard() (*of.App, error) {
 	return of.New(of.Provide(newConfig), of.Provide(newStore), of.Provide(newService), of.Provide(newServer), of.Invoke(use))
 }
@@ -88,18 +78,11 @@ func measure[A application](b *testing.B, build func() (A, error), lifecycle boo
 }
 
 func BenchmarkNew(b *testing.B) {
-	b.Run("Fx", func(b *testing.B) { measure(b, fxApp, false) })
 	b.Run("Omnifuse", func(b *testing.B) { measure(b, standard, false) })
 	b.Run("Typed", func(b *testing.B) { measure(b, typed, false) })
 }
 
 func BenchmarkLifecycle(b *testing.B) {
-	b.Run("Fx", func(b *testing.B) {
-		measure(b, func() (*fx.App, error) {
-			a := fx.New(fx.NopLogger, fx.Provide(newConfig, newStore, newService, fxServer), fx.Invoke(use))
-			return a, a.Err()
-		}, true)
-	})
 	b.Run("Omnifuse", func(b *testing.B) {
 		measure(b, func() (*of.App, error) {
 			return of.New(of.Provide(newConfig), of.Provide(newStore), of.Provide(newService), of.Provide(ofServer), of.Invoke(use))

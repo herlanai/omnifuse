@@ -2,7 +2,6 @@
 package omnifuse
 
 import (
-	"errors"
 	"fmt"
 	"reflect"
 )
@@ -11,27 +10,27 @@ import (
 type Option struct {
 	out  key // nil for invocations
 	call func(*graph) (any, error)
-	err  error
+	raw  any // original function or an extended option
 }
 
-// Supply registers an existing value by its static type, including interface types.
-func Supply[T any](v T) Option {
-	return Option{out: keyOf[T](), call: func(*graph) (any, error) { return v, nil }}
+// In and Out describe tagged parameter and result objects.
+type In struct{}
+type Out struct{}
+
+// special reports types requiring the scoped resolver.
+func special(t reflect.Type) bool {
+	return t == dotType || t.Kind() == reflect.Struct && (IsIn(t) || IsOut(t))
 }
 
-// Populate assigns the resolved singleton to dst during New.
-func Populate[T any](dst *T) Option {
-	if dst == nil {
-		return Option{err: errors.New("nil Populate destination")}
-	}
-	return Invoke1(func(v T) { *dst = v })
-}
+func extended[T any]() bool { return special(reflect.TypeFor[T]()) }
+
+func provider[T any](fn any) Option { return Option{out: keyOf[T](), raw: fn} }
 
 type graph struct {
 	options []Option
 	nodes   []node
 	index   map[key]int
-	life    *Lifecycle
+	app     *App
 }
 
 type node struct {
@@ -51,22 +50,24 @@ var lifeKey = keyOf[*Lifecycle]()
 // New registers all providers, then runs invocations in order. Only reachable
 // constructors run. If initialization fails, discard any partially populated values.
 func New(options ...Option) (*App, error) {
-	app := new(App)
-	g := graph{options: options, nodes: make([]node, len(options)), life: &app.life}
+	for _, o := range options {
+		if o.call == nil {
+			if _, ok := o.raw.(bundle); ok {
+				return New(flatten(options)...)
+			}
+			return build(options, false)
+		}
+	}
+	app := newApp()
+	g := graph{options: options, nodes: make([]node, len(options)), app: app}
 	if len(options) > 32 {
 		g.index = make(map[key]int, len(options))
 	}
 	for i, o := range options {
-		if o.err != nil {
-			return nil, fmt.Errorf("omnifuse: option %d: %w", i, o.err)
-		}
-		if o.call == nil {
-			return nil, fmt.Errorf("omnifuse: invalid option %d", i)
-		}
 		if o.out == nil {
 			continue
 		}
-		if o.out == lifeKey || g.find(o.out, i) >= 0 {
+		if o.out == lifeKey || o.out == shutdownKey || g.find(o.out, i) >= 0 {
 			return nil, fmt.Errorf("omnifuse: duplicate provider for %v", keyType(o.out))
 		}
 		if g.index != nil {
@@ -79,7 +80,7 @@ func New(options ...Option) (*App, error) {
 			continue
 		}
 		if _, err := o.call(&g); err != nil {
-			return nil, fmt.Errorf("omnifuse: invocation %d: %w", i, err)
+			return nil, resolutionError(options, fmt.Errorf("omnifuse: invocation %d: %w", i, err))
 		}
 	}
 	return app, nil
@@ -103,7 +104,10 @@ func (g *graph) find(t key, limit int) int {
 
 func (g *graph) resolve(t key) (any, error) {
 	if t == lifeKey {
-		return g.life, nil
+		return &g.app.life, nil
+	}
+	if t == shutdownKey {
+		return g.app, nil
 	}
 	i := g.find(t, len(g.options))
 	if i < 0 {

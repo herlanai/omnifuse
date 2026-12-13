@@ -44,3 +44,29 @@ func ExampleNew() {
 	// start api
 	// stop api
 }
+
+func ExampleModule() {
+	type Params struct {
+		of.In
+		Address string   `name:"listen"`
+		Plugins []string `group:"plugins"`
+		Debug   bool     `optional:"true"`
+	}
+
+	opts := of.Module("api",
+		of.Supply(of.Annotated{Name: "listen", Target: ":8080"}),
+		of.Provide(of.Annotate(
+			func() []string { return []string{"metrics", "tracing"} },
+			of.ResultTags(`group:"plugins,flatten"`),
+		)),
+		of.Invoke(func(p Params) { fmt.Println(p.Address, len(p.Plugins), p.Debug) }),
+	)
+	if err := of.ValidateApp(opts); err != nil {
+		panic(err)
+	}
+	if _, err := of.New(opts); err != nil {
+		panic(err)
+	}
+	// Output:
+	// :8080 2 false
+}

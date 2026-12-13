@@ -40,8 +40,11 @@ func (l *Lifecycle) seal() {
 
 // App manages one start/stop cycle. Do not copy an App.
 type App struct {
-	life  Lifecycle
-	state atomic.Uint32
+	life                      Lifecycle
+	state                     atomic.Uint32
+	startTimeout, stopTimeout time.Duration
+	bus                       atomic.Pointer[signals]
+	log                       EventLogger
 }
 
 const (
@@ -56,7 +59,7 @@ const (
 var ErrState = errors.New("omnifuse: invalid lifecycle transition")
 
 // Start runs hooks in order. On failure, completed hooks are stopped in
-// reverse order with a separate 15-second rollback context.
+// reverse order with a separate rollback context.
 func (a *App) Start(ctx context.Context) error {
 	if !a.state.CompareAndSwap(fresh, starting) {
 		return ErrState
@@ -67,7 +70,11 @@ func (a *App) Start(ctx context.Context) error {
 			break
 		}
 		if h.OnStart != nil {
-			if err := h.OnStart(ctx); err != nil {
+			err := h.OnStart(ctx)
+			if a.log != nil {
+				a.log.LogEvent(Event{Kind: "start", Target: h.OnStart, Err: err})
+			}
+			if err != nil {
 				return a.rollback(ctx, started, fmt.Errorf("start hook %d: %w", i, err))
 			}
 		}
@@ -81,7 +88,7 @@ func (a *App) Start(ctx context.Context) error {
 }
 
 func (a *App) rollback(ctx context.Context, n int, cause error) error {
-	cleanup, cancel := shutdownContext(ctx)
+	cleanup, cancel := a.shutdownContext(ctx)
 	defer cancel()
 	return errors.Join(cause, a.stop(cleanup, n))
 }
@@ -100,10 +107,15 @@ func (a *App) Stop(ctx context.Context) error {
 
 func (a *App) stop(ctx context.Context, n int) error {
 	defer a.state.Store(stopped)
+	defer a.closeSignals()
 	var errs []error
 	for i := n - 1; i >= 0; i-- {
 		if fn := a.life.hooks[i].OnStop; fn != nil {
-			if err := fn(ctx); err != nil {
+			err := fn(ctx)
+			if a.log != nil {
+				a.log.LogEvent(Event{Kind: "stop", Target: fn, Err: err})
+			}
+			if err != nil {
 				errs = append(errs, fmt.Errorf("stop hook %d: %w", i, err))
 			}
 		}
@@ -111,18 +123,31 @@ func (a *App) stop(ctx context.Context, n int) error {
 	return errors.Join(errs...)
 }
 
-// Run starts the app, waits for cancellation, then stops it with a fresh
-// 15-second deadline. Cancellation after successful startup is a normal exit.
-func (a *App) Run(ctx context.Context) error {
-	if err := a.Start(ctx); err != nil {
+// Run starts the app, waits for cancellation, SIGINT, SIGTERM or Shutdown,
+// then stops it. It never calls os.Exit. Pass at most one context.
+func (a *App) Run(contexts ...context.Context) error {
+	ctx := context.Background()
+	if len(contexts) > 1 {
+		return errors.New("omnifuse: Run accepts at most one context")
+	}
+	if len(contexts) == 1 {
+		ctx = contexts[0]
+	}
+	startup, cancel := context.WithTimeout(ctx, a.startTimeout)
+	err := a.Start(startup)
+	cancel()
+	if err != nil {
 		return err
 	}
-	<-ctx.Done()
-	cleanup, cancel := shutdownContext(ctx)
+	select {
+	case <-ctx.Done():
+	case <-a.Wait():
+	}
+	cleanup, cancel := a.shutdownContext(ctx)
 	defer cancel()
 	return a.Stop(cleanup)
 }
 
-func shutdownContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+func (a *App) shutdownContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), a.stopTimeout)
 }

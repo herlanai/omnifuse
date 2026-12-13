@@ -69,9 +69,6 @@ func TestGraphErrors(t *testing.T) {
 		{"nil", []of.Option{of.Provide1[int, int](nil)}},
 		{"expected", []of.Option{of.Provide(nil)}},
 		{"expected", []of.Option{of.Provide(func() {})}},
-		{"expected", []of.Option{of.Provide(func() (int, string) { return 0, "" })}},
-		{"expected", []of.Option{of.Invoke(func() int { return 0 })}},
-		{"variadic", []of.Option{of.Invoke(func(...int) {})}},
 	} {
 		if app, err := of.New(tc.opts...); app != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("want %q, got %v", tc.want, err)
