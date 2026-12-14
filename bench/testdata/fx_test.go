@@ -98,3 +98,15 @@ func TestParity(t *testing.T) {
 }
 
 func BenchmarkFxScoped(b *testing.B) { measureScoped(b, reference) }
+
+func BenchmarkFxPopulate(b *testing.B) {
+	cfg := newConfig()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		var db *store
+		app := fx.New(fx.NopLogger, fx.Supply(cfg), fx.Provide(newStore), fx.Populate(&db))
+		if err := app.Err(); err != nil || db == nil || db.cfg != cfg {
+			b.Fatalf("unexpected store %v, err %v", db, err)
+		}
+	}
+}

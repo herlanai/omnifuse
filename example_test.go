@@ -7,11 +7,48 @@ import (
 	of "github.com/herlanai/omnifuse"
 )
 
-func ExampleNew() {
-	type Config struct{ Name string }
-	type Service struct{ Name string }
+type Config struct{ Name string }
+type Service struct{ Name string }
 
-	newService := func(c Config) *Service { return &Service{c.Name} }
+func NewService(c *Config) *Service { return &Service{c.Name} }
+
+func ExampleResolve() {
+	svc, err := of.Resolve[*Service](&Config{Name: "api"}, NewService)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(svc.Name)
+	// Output: api
+}
+
+func ExampleBuild() {
+	printName := func(s *Service) { fmt.Println(s.Name) }
+	_, err := of.Build(&Config{Name: "api"}, NewService, printName)
+	if err != nil {
+		panic(err)
+	}
+	// Output: api
+}
+
+func ExampleRun() {
+	register := func(s *Service, lc *of.Lifecycle, shutdown of.Shutdowner) {
+		lc.Append(of.StartStopHook(
+			func() error {
+				fmt.Println("start", s.Name)
+				return shutdown.Shutdown()
+			},
+			func() { fmt.Println("stop", s.Name) },
+		))
+	}
+	if err := of.Run(&Config{Name: "api"}, NewService, register); err != nil {
+		panic(err)
+	}
+	// Output:
+	// start api
+	// stop api
+}
+
+func ExampleNew() {
 	register := func(s *Service, lc *of.Lifecycle) {
 		lc.Append(of.Hook{
 			OnStart: func(context.Context) error {
@@ -26,8 +63,8 @@ func ExampleNew() {
 	}
 
 	app, err := of.New(
-		of.Supply(Config{Name: "api"}),
-		of.Provide1(newService),
+		of.Supply(&Config{Name: "api"}),
+		of.Provide(NewService),
 		of.Invoke(register),
 	)
 	if err != nil {

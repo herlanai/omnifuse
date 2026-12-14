@@ -1,5 +1,7 @@
 # Omnifuse
 
+本项目的代码由 AI 编写。
+
 [English](README.md) | **简体中文**
 
 面向 Go 1.22+ 的轻量依赖注入框架。参考 [Uber Fx](https://github.com/uber-go/fx) 的构造函数注入和应用生命周期设计。依赖解析、模块作用域和图校验均由 Omnifuse 自行实现。框架和常规测试只依赖 Go 标准库。
@@ -10,40 +12,40 @@
 package main
 
 import (
-    "fmt"
-    "log"
+	"fmt"
+	"log"
 
-    of "github.com/herlanai/omnifuse"
+	of "github.com/herlanai/omnifuse"
 )
 
 type Config struct{ Name string }
 type Service struct{ Name string }
 
-func NewService(c Config) *Service { return &Service{c.Name} }
+func NewService(c *Config) *Service { return &Service{c.Name} }
 
 func main() {
-    _, err := of.New(
-        of.Supply(Config{Name: "api"}),
-        of.Provide1(NewService),
-        of.Invoke1(func(s *Service) { fmt.Println(s.Name) }),
-    )
-    if err != nil {
-        log.Fatal(err)
-    }
+	svc, err := of.Resolve[*Service](&Config{Name: "api"}, NewService)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(svc.Name)
 }
 ```
 
-`New` 先注册，再按声明顺序执行 `Invoke` 和 `Populate`。构造函数可以乱序注册，每个应用只构建用到的依赖，每种类型最多构建一次。纯注入场景在 `New` 返回时已经完成。
+只需要一个实例时，用 `Resolve[T]`。要让框架调用函数，或者管理应用的启动和关闭，可以把相同的值和构造函数直接传给 `Build` 或 `Run`。
 
 | 用途 | 写法 |
 | --- | --- |
-| 注入已有值 | `of.Supply(cfg)` |
-| 按接口类型注册 | `of.Supply[io.Writer](os.Stdout)` 或让构造函数返回接口 |
-| 泛型构造函数 | `of.Provide0` 到 `of.Provide3`，数字代表入参数量 |
-| 返回 `(T, error)` | `of.TryProvide0` 到 `of.TryProvide3` |
-| 执行单参数函数 | `of.Invoke1(fn)` 或返回错误的 `of.TryInvoke1(fn)` |
-| 提取实例 | `var svc *Service`，将 `of.Populate(&svc)` 传给 `New` |
-| 任意固定参数数量 | `of.Provide(fn)` 和 `of.Invoke(fn)`，通过反射调用，可与泛型混用 |
+| 取出实例 | `svc, err := of.Resolve[*Service](cfg, NewService)` |
+| 创建应用并执行初始化函数 | `app, err := of.Build(cfg, NewService, register)` |
+| 创建应用、启动并等待退出 | `err := of.Run(cfg, NewService, register)` |
+
+其中 `cfg` 是 `*Config`，`register` 可以是 `func(s *Service)` 或 `func(s *Service, lc *of.Lifecycle) error`。见[可运行示例](example_test.go)。
+
+- 普通值按实际类型注入。返回 `T` 或 `(T, error)` 的函数是构造函数，也支持多个结果。无返回值或只返回错误的函数按声明顺序执行。
+- 构造函数的参数个数和注册顺序不限。每次装配只构建用到的依赖，同一应用内共享实例。`Resolve` 和 `Build` 都不会自动启动钩子。
+- 可以混用现有选项。用 `of.Supply[io.Writer](os.Stdout)` 指定接口类型，用 `of.Supply(fn)` 注入函数本身，用 `of.Invoke(fn)` 执行有返回值的函数并丢弃非错误结果。
+- 现有 `of.New(opts...)` 和 `[]of.Option` 仍可使用。例如 `of.New(of.Supply(cfg), of.Provide(NewService), of.Invoke(register))`。泛型接口 `Provide0`–`Provide3`、`TryProvide0`–`TryProvide3`、`Invoke1` 和 `TryInvoke1` 保持兼容。
 
 ## 模块与依赖标签
 
@@ -84,7 +86,7 @@ if _, err := of.New(opts); err != nil {
 
 ## 生命周期
 
-在构造函数或调用函数中注入 `*of.Lifecycle`，在 `New` 期间通过 `Append` 注册 `of.Hook`。完整示例见 [example_test.go](example_test.go)。
+在构造函数或调用函数中注入 `*of.Lifecycle`，在应用装配期间通过 `Append` 注册 `of.Hook`。完整示例见 [example_test.go](example_test.go)。
 
 - `app.Start(ctx)` 按注册顺序启动。启动失败时逆序回滚已完成的钩子。失败的钩子负责清理自己已申请的资源。
 - `app.Stop(ctx)` 逆序关闭，汇总所有错误。每个应用只启动一次，完成关闭后可以重复调用 Stop。
@@ -101,17 +103,19 @@ go vet ./...
 
 ## 性能
 
-Apple M2 Max，darwin/arm64，Go 1.24.3，Fx v1.24.0。下表为五轮中位数，单位 ns/op，倍数按 Fx 耗时除以 Omnifuse 耗时计算。
+Apple M5，darwin/arm64，Go 1.26.2，Fx v1.24.0。每项测五轮，取耗时中位数，单位为 ns/op。加速比为 Fx 耗时除以对应的 Omnifuse 耗时。
 
-| 场景 | Fx | Omnifuse 反射 | Omnifuse 泛型 | 泛型加速比 |
-| --- | ---: | ---: | ---: | ---: |
-| 4 个构造函数，共享配置 | 71,036 | 1,381 | 391.4 | 181× |
-| 同一依赖图，含一组启动和关闭钩子 | 95,737 | 1,502 | 478.4 | 200× |
-| 20 层依赖链 | 175,823 | 5,789 | 1,621 | 108× |
+| 场景 | Omnifuse 入口 | Omnifuse | Fx | 加速比 |
+| --- | --- | ---: | ---: | ---: |
+| 已有配置，构造并取出一个实例 | `Resolve` 对比 `fx.Populate` | 156.4 | 38,009 | 243× |
+| 4 个构造函数，共享配置 | `Build` | 227.6 | 45,402 | 199× |
+| 同一依赖图，含一组启动和关闭钩子 | `Build` + `Start` + `Stop` | 290.3 | 63,116 | 217× |
+| 20 层依赖链 | `Build` | 869.9 | 119,425 | 137× |
+| [模块、装饰器、标签和值组](bench/parity_test.go) | `New` + 模块选项 | 9,147 | 101,084 | 11.1× |
 
-每次迭代重新注册、创建应用、构造实例并调用末端函数。Fx 使用 `fx.NopLogger`。测试使用轻量构造函数，不含网络、磁盘或数据库 I/O。泛型路径直接调用函数，在这三项测试中达到 100× 目标。反射路径约为 30–64×。结果衡量框架装配和启停开销，不能推算业务请求吞吐量或其他依赖图的加速比。
+每轮中的每次迭代都重新注册、装配和执行，不跨应用缓存依赖图或实例。Fx 使用 `fx.NopLogger`。测试只衡量轻量构造函数的装配和启停开销，不能据此推算业务请求吞吐量。
 
-[模块对照测试](bench/parity_test.go) 同时使用私有依赖、装饰器、命名值、可选依赖、展开值组和生命周期钩子，并检查两个框架的结果是否一致。耗时中位数为 **Omnifuse 13,916 ns/op，Fx 155,152 ns/op，加速约 11.1×**。使用高级选项时，整张图由内置的作用域解析器处理，包括其中的泛型构造函数。100× 目标只在上表三个泛型基准中达成。
+**100× 的适用范围**是表中前四个指针依赖场景。`Build` 在标准 Go 编译器（gc）的 amd64 和 arm64 上，对最多 32 项、每个函数最多 3 个指针参数、构造函数返回单个指针且可附带 `error` 的简单依赖图使用直接调用。`Resolve` 的取值回调占用一项。这条路径使用 `unsafe`，依赖编译器的函数调用约定。可用 `-tags purego` 关闭。其他平台、普通结构体值、接口、显式选项以及复杂依赖图自动走原有解析器。模块对照测试同时核对两套框架的结果，未达到 100×。
 
 在仓库根目录运行本地基准，无需联网。
 
@@ -122,5 +126,5 @@ GOPROXY=off go test ./bench -bench=. -benchmem -count=5
 可选的 [Fx 对照脚本](bench/compare.sh) 在临时 Go 模块中运行参考框架及其间接依赖。如果本地没有缓存这些模块，这一步需要联网。
 
 ```sh
-sh bench/compare.sh -run TestParity -bench=. -benchmem -count=5
+sh bench/compare.sh -run TestParity -bench=. -benchmem -count=5 -benchtime=500ms
 ```

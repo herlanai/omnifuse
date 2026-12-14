@@ -1,5 +1,7 @@
 # Omnifuse
 
+The code in this project was written by AI.
+
 **English** | [简体中文](README.zh-CN.md)
 
 Omnifuse is a lightweight dependency injection framework for Go 1.22+. Its constructor injection and application lifecycle APIs draw on [Uber Fx](https://github.com/uber-go/fx). Omnifuse implements dependency resolution, module scopes and graph validation in Go. The library and its tests use only the standard library.
@@ -10,40 +12,40 @@ Omnifuse is a lightweight dependency injection framework for Go 1.22+. Its const
 package main
 
 import (
-    "fmt"
-    "log"
+	"fmt"
+	"log"
 
-    of "github.com/herlanai/omnifuse"
+	of "github.com/herlanai/omnifuse"
 )
 
 type Config struct{ Name string }
 type Service struct{ Name string }
 
-func NewService(c Config) *Service { return &Service{c.Name} }
+func NewService(c *Config) *Service { return &Service{c.Name} }
 
 func main() {
-    _, err := of.New(
-        of.Supply(Config{Name: "api"}),
-        of.Provide1(NewService),
-        of.Invoke1(func(s *Service) { fmt.Println(s.Name) }),
-    )
-    if err != nil {
-        log.Fatal(err)
-    }
+	svc, err := of.Resolve[*Service](&Config{Name: "api"}, NewService)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(svc.Name)
 }
 ```
 
-`New` registers all providers before running `Invoke` and `Populate` in declaration order. You can register constructors in any order. Each application builds only the dependencies it needs, at most once per type. If you only need dependency injection, setup is complete when `New` returns.
+Use `Resolve[T]` to get one instance. Pass the same values and constructors to `Build` or `Run` to invoke functions or manage an application lifecycle.
 
-| Task | API |
+| Task | Call |
 | --- | --- |
-| Supply an existing value | `of.Supply(cfg)` |
-| Register a value by interface type | Use `of.Supply[io.Writer](os.Stdout)` or return the interface from a constructor |
-| Register a constructor | Use `of.Provide0` through `of.Provide3`. The number is the argument count |
-| Register a constructor returning `(T, error)` | `of.TryProvide0` through `of.TryProvide3` |
-| Call a function with one argument | Use `of.Invoke1(fn)` or `of.TryInvoke1(fn)` if the function returns an error |
-| Retrieve an instance | Declare `var svc *Service` and pass `of.Populate(&svc)` to `New` |
-| Use any fixed number of arguments | `of.Provide(fn)` and `of.Invoke(fn)` use reflection and can be mixed with the generic APIs |
+| Retrieve a service | `svc, err := of.Resolve[*Service](cfg, NewService)` |
+| Build an app and run initializers | `app, err := of.Build(cfg, NewService, register)` |
+| Build, start, and wait for shutdown | `err := of.Run(cfg, NewService, register)` |
+
+Here `cfg` is a `*Config`. The initializer `register` could be a `func(s *Service)` or a `func(s *Service, lc *of.Lifecycle) error`. See the [runnable examples](example_test.go).
+
+- Values register by dynamic type. Functions returning `T` or `(T, error)` are constructors. Multiple results also work. Functions returning nothing or only an error run in declaration order.
+- Constructors can take any number of arguments and appear in any order. Each app builds only reachable dependencies and shares each instance. Neither `Resolve` nor `Build` starts lifecycle hooks.
+- Mix in existing options as needed. Use `of.Supply[io.Writer](os.Stdout)` to bind an interface, `of.Supply(fn)` to inject a function as a value, and `of.Invoke(fn)` to discard non-error results.
+- Existing `of.New(opts...)` and `[]of.Option` still work, including `of.New(of.Supply(cfg), of.Provide(NewService), of.Invoke(register))`. The typed helpers `Provide0`–`Provide3`, `TryProvide0`–`TryProvide3`, `Invoke1`, and `TryInvoke1` remain available.
 
 ## Modules and tagged dependencies
 
@@ -84,7 +86,7 @@ if _, err := of.New(opts); err != nil {
 
 ## Application lifecycle
 
-Inject `*of.Lifecycle` into a constructor or invoked function and call `Append` to register an `of.Hook` during `New`. See [example_test.go](example_test.go) for a complete example.
+Inject `*of.Lifecycle` into a constructor or invoked function and call `Append` to register an `of.Hook` during application construction. See [example_test.go](example_test.go) for a complete example.
 
 - `app.Start(ctx)` runs hooks in registration order. If startup fails, Omnifuse rolls back completed hooks in reverse order. The failing hook must release any resources it acquired.
 - `app.Stop(ctx)` runs stop hooks in reverse order and joins all errors. Each app can start once. You can safely call `Stop` again after shutdown completes.
@@ -101,19 +103,19 @@ go vet ./...
 
 ## Benchmarks
 
-These results are medians of five runs on an Apple M2 Max (darwin/arm64) with Go 1.24.3 and Fx v1.24.0. Times are in ns/op. Speedup is Fx time divided by Omnifuse generic time.
+Medians of five runs on an Apple M5 (darwin/arm64) with Go 1.26.2 and Fx v1.24.0. Times are in ns/op. Speedup is Fx time divided by Omnifuse time.
 
-| Scenario | Fx | Omnifuse (reflection) | Omnifuse (generics) | Generic speedup |
-| --- | ---: | ---: | ---: | ---: |
-| Four constructors sharing a configuration | 71,036 | 1,381 | 391.4 | 181× |
-| Same graph with one start/stop hook pair | 95,737 | 1,502 | 478.4 | 200× |
-| Chain of 20 constructors | 175,823 | 5,789 | 1,621 | 108× |
+| Scenario | Omnifuse API | Omnifuse | Fx | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| Supply a config and retrieve one instance | `Resolve` vs. `fx.Populate` | 156.4 | 38,009 | 243× |
+| Four constructors sharing a configuration | `Build` | 227.6 | 45,402 | 199× |
+| Same graph with one start/stop hook pair | `Build` + `Start` + `Stop` | 290.3 | 63,116 | 217× |
+| Chain of 20 constructors | `Build` | 869.9 | 119,425 | 137× |
+| [Modules, decoration, tags and groups](bench/parity_test.go) | `New` with module options | 9,147 | 101,084 | 11.1× |
 
-Each iteration registers providers, creates an application, builds the dependencies, and invokes the final function. Fx runs with `fx.NopLogger`. The constructors do no network, disk, or database I/O.
+Each iteration registers providers, builds a fresh app, and invokes the consumer or retrieves the result. No graph or instance is cached across apps. Fx runs with `fx.NopLogger`. These measurements cover wiring and lifecycle overhead with lightweight constructors. They do not predict request throughput.
 
-The generic APIs call functions directly and exceeded the 100× target in all three benchmarks. The reflection APIs achieved 30–64× speedups. These tests measure dependency injection and lifecycle overhead. They don't predict request throughput or speedups for other dependency graphs.
-
-The [scoped comparison](bench/parity_test.go) exercises a private provider, decoration, a named value, an optional dependency, a flattened group, and lifecycle hooks. It checks that both implementations produce the same results. Median times were **13,916 ns/op for Omnifuse and 155,152 ns/op for Fx (11.1×)**. Advanced options use the built-in scoped resolver for the entire graph, including generic constructors. The 100× target applies only to the three generic benchmarks above.
+**The 100× target was met for the four pointer-based graphs above.** On amd64 and arm64 with the standard Go compiler (gc), `Build` can call functions directly for simple graphs of up to 32 items with up to three pointer arguments per function, a single pointer per constructor result, and an optional trailing `error`. The retrieval callback in `Resolve` counts as one item. This path uses `unsafe` and depends on the compiler's calling convention. Build with `-tags purego` to disable it. Other platforms, struct values, interfaces, explicit options, and complex graphs fall back to the existing resolver. The scoped comparison checks both frameworks for equivalent results and falls short of 100×.
 
 Run the native benchmarks offline from the repository root.
 
@@ -124,5 +126,5 @@ GOPROXY=off go test ./bench -bench=. -benchmem -count=5
 The optional [Fx comparison](bench/compare.sh) creates a temporary Go module for the reference framework and its transitive dependencies. This step requires network access unless those modules are already cached.
 
 ```sh
-sh bench/compare.sh -run TestParity -bench=. -benchmem -count=5
+sh bench/compare.sh -run TestParity -bench=. -benchmem -count=5 -benchtime=500ms
 ```
