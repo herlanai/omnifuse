@@ -8,7 +8,7 @@ import (
 )
 
 // The stack-local program validates the whole call sequence before executing
-// user code. If planning fails, New can safely handle the original graph.
+// user code. If planning fails, the full resolver handles the original graph.
 type program struct {
 	inputs [maxItems + 1]input // slot 0 is the built-in lifecycle
 	steps  [maxItems]step
@@ -27,7 +27,7 @@ const maxItems = 32
 type input struct {
 	data           ptr
 	fn             reflect.Type
-	out            key
+	out            any
 	visiting, done bool
 	fallible       bool
 }
@@ -35,7 +35,7 @@ type input struct {
 func buildItems(items []any) (*App, error) {
 	var p program
 	if !p.plan(items) {
-		return New(optionsFor(items)...)
+		return buildFallback(items)
 	}
 	app := newApp()
 	defer app.life.seal()
@@ -55,7 +55,7 @@ func buildItems(items []any) (*App, error) {
 }
 
 // Only ordinary pointer dependencies and a trailing error qualify. Delegate
-// everything else (including diagnostics for invalid graphs) to New.
+// everything else (including diagnostics for invalid graphs) to the full resolver.
 func (p *program) plan(items []any) bool {
 	if len(items) > maxItems {
 		return false
@@ -70,7 +70,7 @@ func (p *program) plan(items []any) bool {
 		in := input{data: directData(item)}
 		switch t.Kind() {
 		case reflect.Pointer:
-			if t == reflect.TypeFor[*annotated]() || t.Implements(errorType) {
+			if t.Implements(errorType) {
 				return false
 			}
 			in.out, in.done = reflect.Zero(t).Interface(), true
@@ -111,7 +111,7 @@ func (p *program) plan(items []any) bool {
 }
 
 // A typed nil pointer compares by exact Go type, independently of its value.
-func findInput(inputs []input, t key) int {
+func findInput(inputs []input, t any) int {
 	for i := range inputs {
 		if inputs[i].out == t {
 			return i

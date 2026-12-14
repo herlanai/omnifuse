@@ -45,13 +45,6 @@ func ofServer(c *config, s *service, lc *of.Lifecycle) *server {
 	return srv
 }
 
-func standard() (*of.App, error) {
-	return of.New(of.Provide(newConfig), of.Provide(newStore), of.Provide(newService), of.Provide(newServer), of.Invoke(use))
-}
-func typed() (*of.App, error) {
-	return of.New(of.Provide0(newConfig), of.TryProvide1(newStore), of.Provide1(newService), of.Provide2(newServer), of.Invoke1(use))
-}
-
 type application interface {
 	Start(context.Context) error
 	Stop(context.Context) error
@@ -77,14 +70,12 @@ func measure[A application](b *testing.B, build func() (A, error), lifecycle boo
 	}
 }
 
-func BenchmarkNew(b *testing.B) {
+func BenchmarkBuild(b *testing.B) {
 	b.Run("Build", func(b *testing.B) {
 		measure(b, func() (*of.App, error) {
 			return of.Build(newConfig, newStore, newService, newServer, use)
 		}, false)
 	})
-	b.Run("Omnifuse", func(b *testing.B) { measure(b, standard, false) })
-	b.Run("Typed", func(b *testing.B) { measure(b, typed, false) })
 }
 
 func BenchmarkLifecycle(b *testing.B) {
@@ -93,24 +84,15 @@ func BenchmarkLifecycle(b *testing.B) {
 			return of.Build(newConfig, newStore, newService, ofServer, use)
 		}, true)
 	})
-	b.Run("Omnifuse", func(b *testing.B) {
-		measure(b, func() (*of.App, error) {
-			return of.New(of.Provide(newConfig), of.Provide(newStore), of.Provide(newService), of.Provide(ofServer), of.Invoke(use))
-		}, true)
-	})
-	b.Run("Typed", func(b *testing.B) {
-		measure(b, func() (*of.App, error) {
-			return of.New(of.Provide0(newConfig), of.TryProvide1(newStore), of.Provide1(newService), of.Provide3(ofServer), of.Invoke1(use))
-		}, true)
-	})
 }
 
 // Match the quick start: supply one value, call one constructor, return its result.
-func BenchmarkResolve(b *testing.B) {
+func BenchmarkInto(b *testing.B) {
 	cfg := newConfig()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		db, err := of.Resolve[*store](cfg, newStore)
+		var db *store
+		_, err := of.Build(cfg, newStore, of.Into(&db))
 		if err != nil || db == nil || db.cfg != cfg {
 			b.Fatalf("unexpected store %v, err %v", db, err)
 		}

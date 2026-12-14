@@ -26,18 +26,25 @@ func candidate() (observations, error) {
 		Group    []int  `group:"g"`
 		Optional *store `optional:"true"`
 	}
-	app, err := of.New(
-		of.Supply(of.Annotated{Name: "n", Target: "demo"}, "root"),
+	type group struct {
+		of.Out
+		Items []int `group:"g,flatten"`
+	}
+	app, err := of.Build(
+		struct {
+			of.Out
+			Name string `name:"n"`
+		}{Name: "demo"}, "root",
 		of.Module("child",
-			of.Provide(func() bool { return true }, of.Private),
+			of.Local(func() bool { return true }),
 			of.Decorate(func(s string) string { return s + "/child" }),
-			of.Invoke(func(s string, _ bool) { o.Order = append(o.Order, s) })),
-		of.Provide(of.Annotate(func() ([]int, float64) { o.Count++; return []int{2, 1}, 3 }, of.ResultTags(`group:"g,flatten"`))),
-		of.Invoke(func(p params, _ float64, s string, l *of.Lifecycle) {
+			func(s string, _ bool) { o.Order = append(o.Order, s) }),
+		func() (group, float64) { o.Count++; return group{Items: []int{2, 1}}, 3 },
+		func(p params, _ float64, s string, l *of.Lifecycle) {
 			o.Name, o.Items, o.Absent = p.Name, p.Group, p.Optional == nil
 			o.Order = append(o.Order, s)
 			l.Append(of.StartStopHook(func() { o.Order = append(o.Order, "start") }, func() { o.Order = append(o.Order, "stop") }))
-		}))
+		})
 	if err != nil {
 		return o, err
 	}

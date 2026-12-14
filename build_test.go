@@ -91,25 +91,29 @@ func TestBuildCallShapes(t *testing.T) {
 
 func (d *db) repository() *repo { return &repo{d} }
 
-func TestResolve(t *testing.T) {
+func TestInto(t *testing.T) {
 	d := &db{42}
-	r, err := of.Resolve[*repo](d.repository)
+	var r *repo
+	_, err := of.Build(d.repository, of.Into(&r))
 	if err != nil || r.conn != d {
 		t.Fatal(r, err)
 	}
 	var nilDB *db
 	for _, v := range []any{nilDB, func() *db { return nil }} {
-		got, err := of.Resolve[*db](v)
+		var got *db
+		_, err := of.Build(v, of.Into(&got))
 		if err != nil || got != nil {
 			t.Fatal(got, err)
 		}
 	}
 	buffer := new(bytes.Buffer)
-	w, err := of.Resolve[io.Writer](of.Supply[io.Writer](buffer))
+	var w io.Writer
+	_, err = of.Build(of.Bind[io.Writer](buffer), of.Into(&w))
 	if err != nil || w != buffer {
 		t.Fatal(w, err)
 	}
-	n, err := of.Resolve[int](of.Supply(func() int { return 7 }), func(f func() int) int { return f() })
+	var n int
+	_, err = of.Build(of.Bind(func() int { return 7 }), func(f func() int) int { return f() }, of.Into(&n))
 	if err != nil || n != 7 {
 		t.Fatal(n, err)
 	}
@@ -124,15 +128,17 @@ func TestBuildFallback(t *testing.T) {
 	var got string
 	_, err := of.Build(
 		3,
-		of.Annotated{Name: "user", Target: "Ada"},
+		struct {
+			of.Out
+			User string `name:"user"`
+		}{User: "Ada"},
 		of.Decorate(func(n int) int { return n + 1 }),
 		func(p params) (string, bool, error) { return strings.Repeat(p.User, p.Count), true, nil },
-		of.Invoke(func(s string, ok bool) int {
+		func(s string, ok bool) {
 			if ok {
 				got = s
 			}
-			return len(s)
-		}),
+		},
 	)
 	if err != nil || got != "AdaAdaAdaAda" {
 		t.Fatal(got, err)
@@ -155,7 +161,7 @@ func TestBuildFailures(t *testing.T) {
 	}{
 		{"nil", []any{nil}},
 		{"nil", []any{missing}},
-		{"Private", []any{of.Private}},
+		{"invalid", []any{of.Option{}}},
 		{"duplicate", []any{new(db), func() *db { return nil }}},
 		{"duplicate", []any{new(of.Lifecycle)}},
 		{"missing", []any{func(*db) {}}},
@@ -167,11 +173,12 @@ func TestBuildFailures(t *testing.T) {
 	}
 	cause := errors.New("offline")
 	fail := func() (*db, error) { return &db{}, cause }
-	d, err := of.Resolve[*db](fail)
+	var d *db
+	_, err := of.Build(fail, of.Into(&d))
 	if d != nil || !errors.Is(err, cause) {
 		t.Fatal(d, err)
 	}
-	if err := of.Run(func() error { return cause }); !errors.Is(err, cause) {
+	if _, err := of.Build(func() error { return cause }); !errors.Is(err, cause) {
 		t.Fatal(err)
 	}
 	_, err = of.Build(of.RecoverFromPanics(), func() { panic(cause) })
@@ -190,7 +197,8 @@ func TestBuildConcurrentClosures(t *testing.T) {
 			fn := reflect.MakeFunc(reflect.TypeFor[func() *db](), func([]reflect.Value) []reflect.Value {
 				return []reflect.Value{reflect.ValueOf(&db{i})}
 			})
-			d, err := of.Resolve[*db](fn.Interface())
+			var d *db
+			_, err := of.Build(fn.Interface(), of.Into(&d))
 			if err != nil || d == nil || d.id != i {
 				t.Errorf("want %d, got %v (%v)", i, d, err)
 			}
@@ -201,9 +209,12 @@ func TestBuildConcurrentClosures(t *testing.T) {
 
 func TestRunBuildsAndStops(t *testing.T) {
 	stopped := false
-	err := of.Run(func(s of.Shutdowner, l *of.Lifecycle) {
+	app, err := of.Build(func(s of.Shutdowner, l *of.Lifecycle) {
 		l.Append(of.StartStopHook(func() error { return s.Shutdown() }, func() { stopped = true }))
 	})
+	if err == nil {
+		err = app.Run()
+	}
 	if err != nil || !stopped {
 		t.Fatal(stopped, err)
 	}

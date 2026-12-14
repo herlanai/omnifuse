@@ -110,3 +110,14 @@ func BenchmarkFxPopulate(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkFxInfra(b *testing.B) {
+	c, l, d := config{8080}, &logger{&logAdapter{}}, dialect(driver{})
+	measure(b, func() (*fx.App, error) {
+		app := fx.New(fx.NopLogger, fx.Module("infra", fx.Supply(c, l), fx.Provide((*logger).Slog),
+			fx.Supply(fx.Annotate(d, fx.As(new(dialect))), fx.Private),
+			fx.Provide(fx.Annotate(newRepository, fx.As(fx.Self()), fx.As(new(reader)), fx.As(new(writer)), fx.As(new(productStore))))),
+			fx.Invoke(useRepository))
+		return app, app.Err()
+	}, false)
+}

@@ -12,15 +12,6 @@ type Service struct{ Name string }
 
 func NewService(c *Config) *Service { return &Service{c.Name} }
 
-func ExampleResolve() {
-	svc, err := of.Resolve[*Service](&Config{Name: "api"}, NewService)
-	if err != nil {
-		panic(err)
-	}
-	fmt.Println(svc.Name)
-	// Output: api
-}
-
 func ExampleBuild() {
 	printName := func(s *Service) { fmt.Println(s.Name) }
 	_, err := of.Build(&Config{Name: "api"}, NewService, printName)
@@ -30,25 +21,7 @@ func ExampleBuild() {
 	// Output: api
 }
 
-func ExampleRun() {
-	register := func(s *Service, lc *of.Lifecycle, shutdown of.Shutdowner) {
-		lc.Append(of.StartStopHook(
-			func() error {
-				fmt.Println("start", s.Name)
-				return shutdown.Shutdown()
-			},
-			func() { fmt.Println("stop", s.Name) },
-		))
-	}
-	if err := of.Run(&Config{Name: "api"}, NewService, register); err != nil {
-		panic(err)
-	}
-	// Output:
-	// start api
-	// stop api
-}
-
-func ExampleNew() {
+func ExampleApp_Start() {
 	register := func(s *Service, lc *of.Lifecycle) {
 		lc.Append(of.Hook{
 			OnStart: func(context.Context) error {
@@ -62,10 +35,10 @@ func ExampleNew() {
 		})
 	}
 
-	app, err := of.New(
-		of.Supply(&Config{Name: "api"}),
-		of.Provide(NewService),
-		of.Invoke(register),
+	app, err := of.Build(
+		&Config{Name: "api"},
+		NewService,
+		register,
 	)
 	if err != nil {
 		panic(err)
@@ -82,28 +55,26 @@ func ExampleNew() {
 	// stop api
 }
 
-func ExampleModule() {
-	type Params struct {
-		of.In
-		Address string   `name:"listen"`
-		Plugins []string `group:"plugins"`
-		Debug   bool     `optional:"true"`
-	}
+type Storage struct{ Prefix string }
 
-	opts := of.Module("api",
-		of.Supply(of.Annotated{Name: "listen", Target: ":8080"}),
-		of.Provide(of.Annotate(
-			func() []string { return []string{"metrics", "tracing"} },
-			of.ResultTags(`group:"plugins,flatten"`),
-		)),
-		of.Invoke(func(p Params) { fmt.Println(p.Address, len(p.Plugins), p.Debug) }),
-	)
-	if err := of.ValidateApp(opts); err != nil {
-		panic(err)
-	}
-	if _, err := of.New(opts); err != nil {
+func (s *Storage) New(prefix string) { s.Prefix = prefix }
+func (s *Storage) Read() string      { return s.Prefix }
+func (s *Storage) Write(v string)    { s.Prefix = v }
+
+func ExampleModule() {
+	type Reader interface{ Read() string }
+	type Writer interface{ Write(string) }
+
+	infra := of.Module("infra", of.Local("demo"), of.Component[Storage]())
+	_, err := of.Build(infra, func(r Reader, w Writer, s *Storage) {
+		fmt.Println(r.Read())
+		w.Write("shared")
+		fmt.Println(s.Read())
+	})
+	if err != nil {
 		panic(err)
 	}
 	// Output:
-	// :8080 2 false
+	// demo
+	// shared
 }

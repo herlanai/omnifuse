@@ -10,11 +10,11 @@ import (
 
 func withHooks(t *testing.T, hooks ...of.Hook) *of.App {
 	t.Helper()
-	app, err := of.New(of.Invoke1(func(l *of.Lifecycle) {
+	app, err := of.Build(func(l *of.Lifecycle) {
 		for _, h := range hooks {
 			l.Append(h)
 		}
-	}))
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

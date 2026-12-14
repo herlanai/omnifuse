@@ -33,11 +33,17 @@ type binding struct {
 }
 
 func (m *module) add(target any, kind operation, private bool) (*callSite, error) {
-	fn, err := compile(target, &m.plan.app.life)
-	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", m.name, kind, err)
+	switch v := target.(type) {
+	case *component:
+		target = v.constructor()
+	case supplied:
+		target = v.constructor()
 	}
-	c := &callSite{owner: m, kind: kind, id: len(m.plan.sites), fn: reflect.ValueOf(fn)}
+	fn := reflect.ValueOf(target)
+	if fn.Kind() != reflect.Func || fn.IsNil() {
+		return nil, fmt.Errorf("%s %s: expected non-nil function, got %T", m.name, kind, target)
+	}
+	c := &callSite{owner: m, kind: kind, id: len(m.plan.sites), fn: fn}
 	m.plan.sites = append(m.plan.sites, c)
 	t := c.fn.Type()
 	for i := 0; i < fixedArgs(t); i++ {
@@ -74,6 +80,9 @@ func (m *module) add(target any, kind operation, private bool) (*callSite, error
 		for _, out := range outputs {
 			if err := dest.bind(binding{c, out}); err != nil {
 				return nil, fmt.Errorf("%s: %w", m.name, err)
+			}
+			if kind == provide && out.name == "" && out.group == "" && out.typ.Kind() != reflect.Interface && out.typ.NumMethod() > 0 {
+				dest.candidates = append(dest.candidates, binding{c, out})
 			}
 			count++
 		}
@@ -130,11 +139,28 @@ func (c *callSite) lookup(d dep) []binding {
 			return entries
 		}
 	}
+	if d.name == "" && d.group == "" && d.typ.Kind() == reflect.Interface && d.typ.NumMethod() != 0 {
+		for m := c.owner; m != nil; m = m.parent {
+			var matches []binding
+			for _, b := range m.candidates {
+				if b.output.typ.Implements(d.typ) {
+					// Use the same decorated instance as a concrete lookup.
+					matches = append(matches, c.lookup(b.output.dep)...)
+				}
+			}
+			if len(matches) != 0 {
+				return matches
+			}
+		}
+	}
 	return group
 }
 
 func (c *callSite) fill(s slot, args []reflect.Value) error {
 	entries := c.lookup(s.dep)
+	if s.group == "" && len(entries) > 1 {
+		return fmt.Errorf("ambiguous provider for %s: both %v and %v implement it, bind the interface explicitly", s.dep, entries[0].output.typ, entries[1].output.typ)
+	}
 	if len(entries) == 0 && s.group == "" && !s.optional {
 		return fmt.Errorf("missing provider for %s", s.dep)
 	}

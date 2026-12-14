@@ -27,11 +27,14 @@ func TestMultiResultAndGroups(t *testing.T) {
 	var p params
 	var n int
 	count := 0
-	_, err := of.New(
-		of.Provide(func() (result, int, error) { count++; return result{Name: "a", Items: []int{1, 2}}, 3, nil },
-			of.Annotated{Group: "items", Target: func() int { return 4 }}),
-		of.Populate(&p, &n),
-		of.Invoke(func(p params) int { return len(p.Items) }, func(...int) {}),
+	_, err := of.Build(
+		func() (result, int, error) { count++; return result{Name: "a", Items: []int{1, 2}}, 3, nil },
+		struct {
+			of.Out
+			Item int `group:"items"`
+		}{Item: 4},
+		of.Into(&p), of.Into(&n),
+		func(...int) {},
 	)
 	if err != nil || count != 1 || n != 3 || p.Name != "a" || len(p.Items) != 3 || p.Missing != nil {
 		t.Fatalf("%+v %d %d %v", p, n, count, err)
@@ -40,92 +43,87 @@ func TestMultiResultAndGroups(t *testing.T) {
 
 func TestScope(t *testing.T) {
 	var got string
-	_, err := of.New(of.Options(of.Supply("x", 2)),
+	_, err := of.Build("x", 2,
 		of.Module("sub",
-			of.Provide(func() bool { return true }, of.Private),
+			of.Local(func() bool { return true }),
 			of.Replace(3),
 			of.Decorate(func(s string) string { return s + "y" }),
-			of.Invoke(func(s string, n int, private bool) {
+			func(s string, n int, private bool) {
 				if n != 3 || !private {
 					t.Error("child")
 				}
 				got += s
-			})),
-		of.Invoke(func(s string, n int) {
+			}),
+		func(s string, n int) {
 			if n != 2 {
 				t.Error("parent")
 			}
 			got += s
-		}),
+		},
 	)
 	if err != nil || got != "xyx" {
 		t.Fatalf("got %q %v", got, err)
 	}
-	if err := of.ValidateApp(of.Module("private", of.Supply(1, of.Private)), of.Invoke1(func(int) {})); err == nil {
+	if err := of.Validate(of.Module("private", of.Local(1)), func(int) {}); err == nil {
 		t.Fatal("escaped module")
 	}
 }
 
-func TestAnnotation(t *testing.T) {
+func TestNamedInterfacesAndHooks(t *testing.T) {
 	type named struct {
 		of.In
 		Name string `name:"n"`
 	}
-	var name string
 	var r io.Reader
 	var w io.Writer
 	var b *bytes.Buffer
 	order := ""
-	app, err := of.New(
-		of.Supply(of.Annotated{Name: "n", Target: "test"}),
-		of.Provide(of.Annotate(bytes.NewBufferString, of.ParamTags(`name:"n"`), of.As(new(io.Reader)), of.As(new(io.Writer)), of.As(of.Self()),
-			of.OnStart(func(ctx context.Context, v *bytes.Buffer) error { order += v.String(); return nil }),
-			of.OnStop(func(s named) { order += s.Name }))),
-		of.Populate(of.Annotate(&name, of.ParamTags(`name:"n"`)), &r, &w, &b),
-		of.Invoke(of.Annotate(func(buf io.Reader) {
-			if buf != b {
-				t.Fatal("From")
-			}
-		}, of.From(new(*bytes.Buffer)))),
+	app, err := of.Build(
+		struct {
+			of.Out
+			Name string `name:"n"`
+		}{Name: "test"},
+		func(p named) *bytes.Buffer { return bytes.NewBufferString(p.Name) },
+		of.Into(&r), of.Into(&w), of.Into(&b),
+		func(buf *bytes.Buffer, p named, l *of.Lifecycle) {
+			l.Append(of.StartStopHook(func() { order += buf.String() }, func() { order += p.Name }))
+		},
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if name != "test" || r != b || w != b {
-		t.Fatal("identity")
+	if err != nil || r != b || w != b {
+		t.Fatal(err, r, w, b)
 	}
 	ctx := context.Background()
 	if err = app.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err = app.Stop(ctx); err != nil || order != "testtest" {
-		t.Fatal(order, err)
+		t.Fatal(err, order)
 	}
 }
 
 func TestValidate(t *testing.T) {
 	cause := errors.New("failure")
 	var n int
-	opts := []of.Option{of.Provide0(func() int { n++; return 7 }), of.Invoke1(func(int) { n++ }), of.Populate(&n)}
-	if err := of.ValidateApp(opts...); err != nil || n != 0 {
+	opts := []any{func() int { n++; return 7 }, func(int) { n++ }, of.Into(&n)}
+	if err := of.Validate(opts...); err != nil || n != 0 {
 		t.Fatal(n, err)
 	}
-	if _, err := of.New(opts...); err != nil || n != 7 {
+	if _, err := of.Build(opts...); err != nil || n != 7 {
 		t.Fatal(n, err)
 	}
-	if err := of.ValidateApp(of.Invoke1(func(int) {})); err == nil {
+	if err := of.Validate(func(int) {}); err == nil {
 		t.Fatal("missing")
 	} else if dot, e := of.VisualizeError(err); e != nil || !strings.Contains(dot, "digraph") {
 		t.Fatal(dot, e)
 	}
-	if _, err := of.New(of.Error(cause)); !errors.Is(err, cause) {
+	if _, err := of.Build(of.Error(cause)); !errors.Is(err, cause) {
 		t.Fatal(err)
 	}
-	if _, err := of.New(of.RecoverFromPanics(), of.Invoke(func() { panic("oops") })); err == nil || !strings.Contains(err.Error(), "oops") {
+	if _, err := of.Build(of.RecoverFromPanics(), func() { panic("oops") }); err == nil || !strings.Contains(err.Error(), "oops") {
 		t.Fatal(err)
 	}
 	var graph of.DotGraph
-	if _, err := of.New(of.Supply(1), of.Populate(&graph)); err != nil || !strings.Contains(string(graph), "digraph") {
+	if _, err := of.Build(1, of.Into(&graph)); err != nil || !strings.Contains(string(graph), "digraph") {
 		t.Fatal(graph, err)
 	}
 }
@@ -133,10 +131,10 @@ func TestValidate(t *testing.T) {
 func TestShutdown(t *testing.T) {
 	var s of.Shutdowner
 	var calls string
-	app, err := of.New(of.StartTimeout(2*time.Second), of.StopTimeout(time.Second),
-		of.Populate(&s), of.Invoke1(func(l *of.Lifecycle) {
+	app, err := of.Build(of.StartTimeout(2*time.Second), of.StopTimeout(time.Second),
+		of.Into(&s), func(l *of.Lifecycle) {
 			l.Append(of.StartStopHook(func() { calls += "a" }, func(context.Context) error { calls += "b"; return nil }))
-		}))
+		})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,19 +154,30 @@ func TestShutdown(t *testing.T) {
 }
 
 func TestSoftGroupAndVariadic(t *testing.T) {
+	type output struct {
+		of.Out
+		Value int `group:"g"`
+	}
+	type soft struct {
+		of.In
+		Items []int `group:"g,soft"`
+	}
+	type hard struct {
+		of.In
+		Items []int `group:"g"`
+	}
 	var count int
-	_, err := of.New(
-		of.Provide(of.Annotate(func() int { count++; return 2 }, of.ResultTags(`group:"g"`))),
-		of.Invoke(of.Annotate(func(items ...int) {
-			if len(items) != 0 {
-				t.Fatal(items)
+	_, err := of.Build(func() output { count++; return output{Value: 2} },
+		func(p soft) {
+			if len(p.Items) != 0 {
+				t.Fatal(p.Items)
 			}
-		}, of.ParamTags(`group:"g,soft"`)),
-			of.Annotate(func(items ...int) {
-				if len(items) != 1 {
-					t.Fatal(items)
-				}
-			}, of.ParamTags(`group:"g"`))),
+		},
+		func(p hard, items ...int) {
+			if len(p.Items) != 1 || len(items) != 0 {
+				t.Fatal(p.Items, items)
+			}
+		},
 	)
 	if err != nil || count != 1 {
 		t.Fatal(count, err)
@@ -185,22 +194,22 @@ func (l *logger) LogEvent(e of.Event) { l.events = append(l.events, e.Kind) }
 
 func TestDiagnostics(t *testing.T) {
 	h := new(handler)
-	_, err := of.New(of.ErrorHook(h), of.Invoke1(func(int) {}))
+	_, err := of.Build(of.ErrorHook(h), func(int) {})
 	if err == nil || h.err != err {
 		t.Fatal("handler did not receive original error")
 	}
-	_, err = of.New(of.Invoke1(func(int) {}))
+	_, err = of.Build(func(int) {})
 	if dot, e := of.VisualizeError(err); e != nil || !strings.Contains(dot, "digraph") {
 		t.Fatal(dot, e)
 	}
 	l := new(logger)
-	app, err := of.New(
-		of.Supply("log"),
+	app, err := of.Build(
+		"log",
 		of.WithLogger(func(s string) of.EventLogger { return l }),
-		of.Invoke1(func(lc *of.Lifecycle) {
+		func(lc *of.Lifecycle) {
 			lc.Append(of.StartHook(func() error { return nil }))
 			lc.Append(of.StopHook(func(context.Context) {}))
-		}),
+		},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -216,31 +225,27 @@ func TestDiagnostics(t *testing.T) {
 	}
 }
 
-func TestNestedOptions(t *testing.T) {
+func TestNestedModules(t *testing.T) {
 	var result string
-	_, err := of.New(of.Options(of.Options(of.Supply(4)), of.Options()), of.Provide(func(n int) bool { return n == 4 }, func(ok bool) string {
+	_, err := of.Build(of.Module("outer", of.Module("inner", 4)), func(n int) bool { return n == 4 }, func(ok bool) string {
 		if ok {
 			return "ok"
 		}
 		return ""
-	}), of.Invoke(func(s string) { result = s }, func() {}))
+	}, func(s string) { result = s }, func() {})
 	if err != nil || result != "ok" {
 		t.Fatal(result, err)
 	}
 }
 
 func TestValidationFailures(t *testing.T) {
-	for _, opt := range []of.Option{
-		of.Provide(of.Annotate(func() int { return 3 }, of.As(new(io.Reader)))),
-		of.Provide(of.Annotate(func(s string) int { return 3 }, of.From(new(int)))),
-		of.Provide(of.Annotate(func() int { return 3 }, of.OnStop(func(string) {}))),
-		of.Supply(of.Annotated{Name: "x", Group: "g", Target: 1}),
-		of.Invoke(of.Annotate(func(int) {}, of.ParamTags("a"), of.ParamTags("b"))),
-		of.Provide(func() (int, int) { return 1, 2 }),
+	for _, opt := range []any{
+		of.Local(func() {}), of.Component[int](), nil,
+		func() (int, int) { return 1, 2 },
 		of.Decorate(nil),
-		of.Populate(new(int), (*string)(nil)),
+		of.Into[string](nil),
 	} {
-		if err := of.ValidateApp(opt); err == nil {
+		if err := of.Validate(opt); err == nil {
 			t.Errorf("expected invalid option %+v", opt)
 		}
 	}
@@ -255,13 +260,11 @@ func TestTypedObjectsAndPrivateDependency(t *testing.T) {
 		of.In
 		X int `name:"x"`
 	}
-	var dest struct {
-		X int `name:"x"`
-	}
+	var dest inputs
 	var got int
-	_, err := of.New(
-		of.Module("m", of.Supply(5, of.Private), of.Provide1(func(n int) inner { return inner{X: n} })),
-		of.Invoke1(func(p inputs) { got = p.X }), of.Extract(&dest),
+	_, err := of.Build(
+		of.Module("m", of.Local(5), func(n int) inner { return inner{X: n} }),
+		func(p inputs) { got = p.X }, of.Into(&dest),
 	)
 	if err != nil || got != 5 || dest.X != 5 {
 		t.Fatal(got, dest, err)
@@ -270,11 +273,11 @@ func TestTypedObjectsAndPrivateDependency(t *testing.T) {
 
 func TestRunTimeoutRollback(t *testing.T) {
 	cleaned := false
-	app, err := of.New(of.StartTimeout(20*time.Millisecond), of.StopTimeout(time.Second),
-		of.Invoke1(func(l *of.Lifecycle) {
+	app, err := of.Build(of.StartTimeout(20*time.Millisecond), of.StopTimeout(time.Second),
+		func(l *of.Lifecycle) {
 			l.Append(of.StopHook(func(ctx context.Context) { cleaned = ctx.Err() == nil }))
 			l.Append(of.StartHook(func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }))
-		}))
+		})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,16 +289,16 @@ func TestRunTimeoutRollback(t *testing.T) {
 func TestDecoratedInterface(t *testing.T) {
 	var got io.Reader
 	replacement := bytes.NewBufferString("new")
-	_, err := of.New(of.Supply[io.Reader](bytes.NewBufferString("old")),
-		of.Replace(of.Annotate(replacement, of.As(new(io.Reader)))),
-		of.Populate(&got))
+	_, err := of.Build(of.Bind[io.Reader](bytes.NewBufferString("old")),
+		of.Replace[io.Reader](replacement),
+		of.Into(&got))
 	if err != nil || got != replacement {
 		t.Fatal(got, err)
 	}
 }
 
 func TestConcurrentShutdown(t *testing.T) {
-	app, err := of.New()
+	app, err := of.Build()
 	if err != nil {
 		t.Fatal(err)
 	}

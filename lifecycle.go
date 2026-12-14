@@ -22,7 +22,7 @@ type Lifecycle struct {
 	sealed bool
 }
 
-// Append registers a hook during New. Calling Append after New panics.
+// Append registers a hook during Build. Calling Append after Build panics.
 func (l *Lifecycle) Append(h Hook) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

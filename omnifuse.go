@@ -1,130 +1,44 @@
-// Package omnifuse wires Go constructors into application-scoped singletons.
+// Package omnifuse assembles applications from Go values and functions.
 package omnifuse
 
-import (
-	"fmt"
-	"reflect"
-)
+import "reflect"
 
-// Option describes a provider or an invocation. Options can be reused across apps.
-type Option struct {
-	out  key // nil for invocations
-	call func(*graph) (any, error)
-	raw  any // original function or an extended option
-}
+// Option describes a module or a change to the default wiring rules.
+type Option struct{ raw any }
 
-// In and Out describe tagged parameter and result objects.
+// In marks a parameter struct whose fields are injected individually.
 type In struct{}
+
+// Out marks a result struct whose fields are provided individually.
 type Out struct{}
 
-// special reports types requiring the scoped resolver.
+var (
+	inType    = reflect.TypeFor[In]()
+	outType   = reflect.TypeFor[Out]()
+	errorType = reflect.TypeFor[error]()
+)
+
 func special(t reflect.Type) bool {
 	return t == dotType || t.Kind() == reflect.Struct && (IsIn(t) || IsOut(t))
 }
 
-func extended[T any]() bool { return special(reflect.TypeFor[T]()) }
+// Build registers values and constructors, then runs initializers in order.
+// A function that returns nothing or just an error is an initializer.
+// Other functions are lazy constructors, optionally returning a final error.
+// Dependencies match by type, then by a unique implementation of a non-empty
+// interface. Each application builds its own instances. Call app.Run to start
+// lifecycle hooks and wait for shutdown.
+//
+// On gc/amd64 and gc/arm64, small pointer-only graphs use an unsafe direct
+// call path. Build with -tags purego to use portable calls throughout.
+func Build(items ...any) (*App, error) { return buildItems(items) }
 
-func provider[T any](fn any) Option { return Option{out: keyOf[T](), raw: fn} }
-
-type graph struct {
-	options []Option
-	nodes   []node
-	index   map[key]int
-	app     *App
+// Validate checks the same declarations as Build without calling user code.
+func Validate(items ...any) error {
+	_, err := build(items, true)
+	return err
 }
 
-type node struct {
-	value           any
-	visiting, ready bool
-}
-
-// A typed nil *T is comparable even when T is a slice, map or interface.
-// Distinct types fail equality at the interface type check.
-type key any
-
-func keyOf[T any]() key          { return (*T)(nil) }
-func keyType(k key) reflect.Type { return reflect.TypeOf(k).Elem() }
-
-var lifeKey = keyOf[*Lifecycle]()
-
-// New registers all providers, then runs invocations in order. Only reachable
-// constructors run. If initialization fails, discard any partially populated values.
-func New(options ...Option) (*App, error) {
-	for _, o := range options {
-		if o.call == nil {
-			if _, ok := o.raw.(bundle); ok {
-				return New(flatten(options)...)
-			}
-			return build(options, false)
-		}
-	}
-	app := newApp()
-	g := graph{options: options, nodes: make([]node, len(options)), app: app}
-	if len(options) > 32 {
-		g.index = make(map[key]int, len(options))
-	}
-	for i, o := range options {
-		if o.out == nil {
-			continue
-		}
-		if o.out == lifeKey || o.out == shutdownKey || g.find(o.out, i) >= 0 {
-			return nil, fmt.Errorf("omnifuse: duplicate provider for %v", keyType(o.out))
-		}
-		if g.index != nil {
-			g.index[o.out] = i
-		}
-	}
-	defer app.life.seal()
-	for i, o := range options {
-		if o.out != nil {
-			continue
-		}
-		if _, err := o.call(&g); err != nil {
-			return nil, resolutionError(options, fmt.Errorf("omnifuse: invocation %d: %w", i, err))
-		}
-	}
-	return app, nil
-}
-
-// Linear scans avoid building a map for small graphs.
-func (g *graph) find(t key, limit int) int {
-	if g.index != nil {
-		if i, ok := g.index[t]; ok {
-			return i
-		}
-	} else {
-		for i := 0; i < limit; i++ {
-			if g.options[i].out == t {
-				return i
-			}
-		}
-	}
-	return -1
-}
-
-func (g *graph) resolve(t key) (any, error) {
-	if t == lifeKey {
-		return &g.app.life, nil
-	}
-	if t == shutdownKey {
-		return g.app, nil
-	}
-	i := g.find(t, len(g.options))
-	if i < 0 {
-		return nil, fmt.Errorf("missing provider for %v", keyType(t))
-	}
-	n := &g.nodes[i]
-	if n.ready {
-		return n.value, nil
-	}
-	if n.visiting {
-		return nil, fmt.Errorf("dependency cycle at %v", keyType(t))
-	}
-	n.visiting = true
-	v, err := g.options[i].call(g)
-	if err != nil {
-		return nil, fmt.Errorf("building %v: %w", keyType(t), err)
-	}
-	n.value, n.ready, n.visiting = v, true, false
-	return v, nil
+func initializer(t reflect.Type) bool {
+	return t.NumOut() == 0 || t.NumOut() == 1 && t.Out(0).Implements(errorType)
 }

@@ -18,8 +18,6 @@ type ShutdownOption func(*ShutdownSignal)
 
 func ExitCode(code int) ShutdownOption { return func(s *ShutdownSignal) { s.ExitCode = code } }
 
-var shutdownKey = keyOf[Shutdowner]()
-
 // Allocate signal handling only for applications that use it.
 type signals struct {
 	mu       sync.Mutex

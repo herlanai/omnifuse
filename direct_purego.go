@@ -3,5 +3,5 @@
 package omnifuse
 
 func buildItems(items []any) (*App, error) {
-	return New(optionsFor(items)...)
+	return buildFallback(items)
 }

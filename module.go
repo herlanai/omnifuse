@@ -12,11 +12,6 @@ type DotGraph string
 
 var dotType = reflect.TypeFor[DotGraph]()
 
-type privateOption struct{}
-
-// Private restricts providers in a Provide or Supply call to their module and its children.
-var Private privateOption
-
 type registration struct {
 	target  any
 	private bool
@@ -28,12 +23,14 @@ type module struct {
 	providers           []registration
 	decorators, invokes []any
 	parent              *module
-	values              map[dep][]binding
-	changes             map[dep]binding
-	calls               []*callSite
-	loggerCall          *callSite
-	logger              any
-	log                 EventLogger
+
+	candidates []binding
+	values     map[dep][]binding
+	changes    map[dep]binding
+	calls      []*callSite
+	loggerCall *callSite
+	logger     any
+	log        EventLogger
 }
 type plan struct {
 	app      *App
@@ -46,62 +43,57 @@ type plan struct {
 }
 
 type directive func(*module)
-type bundle []Option
 
 func configure(f directive) Option { return Option{raw: f} }
 func (m *module) provide(fn any, private bool) {
 	m.providers = append(m.providers, registration{fn, private})
 }
-func (m *module) apply(opts []Option) {
-	for i, o := range opts {
-		switch v := o.raw.(type) {
-		case bundle:
-			m.apply(v)
-		case directive:
-			v(m)
+
+// Module uses the same declarations as Build. Its initializers run before
+// those of its parent. Only Local dependencies stay inside the module.
+func Module(name string, items ...any) Option { return Option{raw: scope{name, items}} }
+
+type scope struct {
+	name  string
+	items []any
+}
+
+func (m *module) apply(items []any) {
+	for i, item := range items {
+		switch v := item.(type) {
+		case Option:
+			switch o := v.raw.(type) {
+			case scope:
+				child := &module{name: o.name, parent: m, plan: m.plan}
+				child.apply(o.items)
+				m.children = append(m.children, child)
+			case local:
+				if o.typ.Kind() == reflect.Func {
+					m.provide(o.value, true)
+				} else {
+					m.provide(supplied(o), true)
+				}
+			case supplied, *component:
+				m.provide(o, false)
+			case directive:
+				o(m)
+			default:
+				m.plan.errs = append(m.plan.errs, fmt.Errorf("%s: invalid option %d", m.name, i))
+			}
 		case nil:
-			m.plan.errs = append(m.plan.errs, fmt.Errorf("invalid option %d", i))
-		case error:
-			m.plan.errs = append(m.plan.errs, v)
+			m.plan.errs = append(m.plan.errs, fmt.Errorf("%s: untyped nil at item %d, use Bind[T](nil)", m.name, i))
 		default:
-			if o.out != nil {
-				m.provide(v, false)
-			} else {
-				m.invokes = append(m.invokes, v)
+			t := reflect.TypeOf(item)
+			switch {
+			case t.Kind() != reflect.Func:
+				m.provide(supplied{t, item}, false)
+			case initializer(t):
+				m.invokes = append(m.invokes, item)
+			default:
+				m.provide(item, false)
 			}
 		}
 	}
-}
-
-// Options bundles options without adding a scope.
-func Options(opts ...Option) Option { return Option{raw: flatten(opts)} }
-
-func flatten(opts []Option) bundle {
-	var flat bundle
-	for i, o := range opts {
-		if nested, ok := o.raw.(bundle); ok {
-			if flat == nil {
-				flat = make(bundle, 0, len(opts))
-				flat = append(flat, opts[:i]...)
-			}
-			flat = append(flat, nested...)
-		} else if flat != nil {
-			flat = append(flat, o)
-		}
-	}
-	if flat == nil {
-		flat = opts
-	}
-	return flat
-}
-
-// Module groups options in a child scope. Child invocations run before parent invocations.
-func Module(name string, opts ...Option) Option {
-	return configure(func(m *module) {
-		child := &module{name: name, plan: m.plan, parent: m}
-		child.apply(opts)
-		m.children = append(m.children, child)
-	})
 }
 
 // Decorate transforms existing dependencies within this module.
@@ -109,14 +101,8 @@ func Decorate(fns ...any) Option {
 	return configure(func(m *module) { m.decorators = append(m.decorators, fns...) })
 }
 
-// Replace substitutes values in the current scope.
-func Replace(values ...any) Option {
-	fns := make([]any, len(values))
-	for i, v := range values {
-		fns[i] = constant(v)
-	}
-	return Decorate(fns...)
-}
+// Replace overrides the binding for T within this module.
+func Replace[T any](value T) Option { return Decorate(func() T { return value }) }
 
 // Error aborts initialization with the supplied non-nil errors.
 func Error(errs ...error) Option {
@@ -144,9 +130,6 @@ func StopTimeout(d time.Duration) Option {
 	return configure(func(m *module) { m.plan.app.stopTimeout = d })
 }
 
-// ValidateApp checks the graph without executing user code or populating targets.
-func ValidateApp(opts ...Option) error { _, err := build(opts, true); return err }
-
 type graphError struct {
 	error
 	dot string
@@ -163,7 +146,7 @@ func VisualizeError(err error) (string, error) {
 	return e.dot, nil
 }
 
-func build(opts []Option, dry bool) (app *App, err error) {
+func build(opts []any, dry bool) (app *App, err error) {
 	p := &plan{app: newApp(), dry: dry}
 	defer p.app.life.seal()
 	root := &module{name: "root", plan: p}
@@ -244,12 +227,6 @@ type EventLogger interface{ LogEvent(Event) }
 // WithLogger accepts a constructor returning EventLogger, optionally with an error.
 func WithLogger(constructor any) Option { return configure(func(m *module) { m.logger = constructor }) }
 
-type discardLogger struct{}
-
-func (discardLogger) LogEvent(Event) {}
-
-var NopLogger = WithLogger(func() EventLogger { return discardLogger{} })
-
 func (m *module) run(parent EventLogger) error {
 	m.log = parent
 	if c := m.loggerCall; c != nil {
@@ -287,25 +264,4 @@ func (m *module) run(parent EventLogger) error {
 		}
 	}
 	return nil
-}
-
-// Printer is implemented by log.Logger.
-type Printer interface{ Printf(string, ...any) }
-type printerLogger struct{ Printer }
-
-func (l printerLogger) LogEvent(e Event) {
-	l.Printf("[omnifuse] %s %s %T err=%v", e.Module, e.Kind, e.Target, e.Err)
-}
-
-// Logger adapts a printf-style logger to WithLogger.
-func Logger(p Printer) Option { return WithLogger(func() EventLogger { return printerLogger{p} }) }
-
-// On a fast-path failure, render diagnostics without running constructors again.
-func resolutionError(opts []Option, cause error) error {
-	if err := ValidateApp(opts...); err != nil {
-		if dot, e := VisualizeError(err); e == nil {
-			return &graphError{cause, dot}
-		}
-	}
-	return cause
 }
